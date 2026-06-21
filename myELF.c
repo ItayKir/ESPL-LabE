@@ -102,15 +102,133 @@ void examine_elf_file() {
 }
 
 void print_section_names() {
-    printf("Not implemented yet\n");
+    if (num_open_files == 0) {
+        printf("No ELF files are currently mapped.\n");
+        return;
+    }
+    
+    for (int i = 0; i < num_open_files; i++) {
+        Elf32_Ehdr *ehdr = (Elf32_Ehdr *) elf_files[i].map_start;
+        Elf32_Shdr *shdr = (Elf32_Shdr *) ((char *)elf_files[i].map_start + ehdr->e_shoff);
+        Elf32_Shdr *sh_strtab = &shdr[ehdr->e_shstrndx];
+        const char *sh_strtab_p = (const char *)elf_files[i].map_start + sh_strtab->sh_offset;
+        
+        printf("File %s\n", elf_files[i].file_name);
+        if (debug_mode) {
+            fprintf(stderr, "Debug: shstrndx=%d, sh_strtab_offset=%#x\n", 
+                    ehdr->e_shstrndx, sh_strtab->sh_offset);
+        }
+        
+        printf("[Nr] Name              Addr     Off    Size   Type\n");
+        for (int j = 0; j < ehdr->e_shnum; j++) {
+            const char *name = sh_strtab_p + shdr[j].sh_name;
+            printf("[%2d] %-17s %08x %06x %06x %x\n", 
+                   j, name, shdr[j].sh_addr, shdr[j].sh_offset, shdr[j].sh_size, shdr[j].sh_type);
+        }
+        printf("\n");
+    }
 }
 
 void print_symbols() {
-    printf("Not implemented yet\n");
+    if (num_open_files == 0) {
+        printf("No ELF files are currently mapped.\n");
+        return;
+    }
+    
+    for (int i = 0; i < num_open_files; i++) {
+        Elf32_Ehdr *ehdr = (Elf32_Ehdr *) elf_files[i].map_start;
+        Elf32_Shdr *shdr = (Elf32_Shdr *) ((char *)elf_files[i].map_start + ehdr->e_shoff);
+        Elf32_Shdr *sh_strtab = &shdr[ehdr->e_shstrndx];
+        const char *sh_strtab_p = (const char *)elf_files[i].map_start + sh_strtab->sh_offset;
+        
+        for (int j = 0; j < ehdr->e_shnum; j++) {
+            if (shdr[j].sh_type == SHT_SYMTAB || shdr[j].sh_type == SHT_DYNSYM) {
+                Elf32_Sym *symtab = (Elf32_Sym *)((char *)elf_files[i].map_start + shdr[j].sh_offset);
+                int num_syms = shdr[j].sh_size / sizeof(Elf32_Sym);
+                Elf32_Shdr *strtab_sec = &shdr[shdr[j].sh_link];
+                const char *strtab_p = (const char *)elf_files[i].map_start + strtab_sec->sh_offset;
+                
+                printf("File %s\n", elf_files[i].file_name);
+                if (debug_mode) {
+                    fprintf(stderr, "Debug: Symbol table '%s' size %#x, %d entries\n", 
+                            sh_strtab_p + shdr[j].sh_name, shdr[j].sh_size, num_syms);
+                }
+                
+                printf("[Nr] Value    Sec_idx Sec_name         Sym_name\n");
+                for (int k = 0; k < num_syms; k++) {
+                    const char *sym_name = strtab_p + symtab[k].st_name;
+                    char sec_name[32] = "";
+                    
+                    if (symtab[k].st_shndx == SHN_UNDEF) {
+                        strcpy(sec_name, "UNDEF");
+                    } else if (symtab[k].st_shndx == SHN_ABS) {
+                        strcpy(sec_name, "ABS");
+                    } else if (symtab[k].st_shndx == SHN_COMMON) {
+                        strcpy(sec_name, "COMMON");
+                    } else if (symtab[k].st_shndx < ehdr->e_shnum) {
+                        strncpy(sec_name, sh_strtab_p + shdr[symtab[k].st_shndx].sh_name, 31);
+                    } else {
+                        strcpy(sec_name, "UNKNOWN");
+                    }
+                    
+                    printf("[%2d] %08x %7d %-16s %s\n", 
+                           k, symtab[k].st_value, symtab[k].st_shndx, sec_name, sym_name);
+                }
+                printf("\n");
+            }
+        }
+    }
 }
 
 void print_relocations() {
-    printf("Not implemented yet\n");
+    if (num_open_files == 0) {
+        printf("No ELF files are currently mapped.\n");
+        return;
+    }
+    
+    for (int i = 0; i < num_open_files; i++) {
+        Elf32_Ehdr *ehdr = (Elf32_Ehdr *) elf_files[i].map_start;
+        Elf32_Shdr *shdr = (Elf32_Shdr *) ((char *)elf_files[i].map_start + ehdr->e_shoff);
+        
+        int printed_file = 0;
+        
+        for (int j = 0; j < ehdr->e_shnum; j++) {
+            if (shdr[j].sh_type == SHT_REL) {
+                if (!printed_file) {
+                    printf("File %s\n", elf_files[i].file_name);
+                    printed_file = 1;
+                }
+                
+                Elf32_Rel *rel = (Elf32_Rel *)((char *)elf_files[i].map_start + shdr[j].sh_offset);
+                int num_rels = shdr[j].sh_size / sizeof(Elf32_Rel);
+                
+                Elf32_Shdr *symtab_sec = &shdr[shdr[j].sh_link];
+                Elf32_Sym *symtab = (Elf32_Sym *)((char *)elf_files[i].map_start + symtab_sec->sh_offset);
+                
+                Elf32_Shdr *strtab_sec = &shdr[symtab_sec->sh_link];
+                const char *strtab_p = (const char *)elf_files[i].map_start + strtab_sec->sh_offset;
+                
+                Elf32_Shdr *sh_strtab = &shdr[ehdr->e_shstrndx];
+                const char *sh_strtab_p = (const char *)elf_files[i].map_start + sh_strtab->sh_offset;
+                
+                printf("Relocation section '%s' at offset %#x contains %d entries:\n",
+                       sh_strtab_p + shdr[j].sh_name, shdr[j].sh_offset, num_rels);
+                       
+                printf("Offset   Info     Type     Sym.Value Sym.Name\n");
+                for (int k = 0; k < num_rels; k++) {
+                    int sym_idx = ELF32_R_SYM(rel[k].r_info);
+                    int type = ELF32_R_TYPE(rel[k].r_info);
+                    
+                    int sym_value = symtab[sym_idx].st_value;
+                    const char *sym_name = strtab_p + symtab[sym_idx].st_name;
+                    
+                    printf("%08x %08x %-8d %08x  %s\n", 
+                           rel[k].r_offset, rel[k].r_info, type, sym_value, sym_name);
+                }
+                printf("\n");
+            }
+        }
+    }
 }
 
 void check_files_for_merge() {
