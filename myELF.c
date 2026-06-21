@@ -231,12 +231,204 @@ void print_relocations() {
     }
 }
 
+Elf32_Sym* get_symtab(int file_idx, int *out_num_syms, const char **out_strtab) {
+    Elf32_Ehdr *ehdr = (Elf32_Ehdr *) elf_files[file_idx].map_start;
+    Elf32_Shdr *shdr = (Elf32_Shdr *) ((char *)elf_files[file_idx].map_start + ehdr->e_shoff);
+    for (int j = 0; j < ehdr->e_shnum; j++) {
+        if (shdr[j].sh_type == SHT_SYMTAB) {
+            *out_num_syms = shdr[j].sh_size / sizeof(Elf32_Sym);
+            Elf32_Shdr *strtab_sec = &shdr[shdr[j].sh_link];
+            *out_strtab = (const char *)elf_files[file_idx].map_start + strtab_sec->sh_offset;
+            return (Elf32_Sym *)((char *)elf_files[file_idx].map_start + shdr[j].sh_offset);
+        }
+    }
+    return NULL;
+}
+
 void check_files_for_merge() {
-    printf("Not implemented yet\n");
+    if (num_open_files < 2) {
+        printf("Error: need 2 mapped ELF files for merge check.\n");
+        return;
+    }
+    
+    int num_syms1 = 0;
+    const char *strtab1 = NULL;
+    Elf32_Sym *symtab1 = get_symtab(0, &num_syms1, &strtab1);
+    
+    int num_syms2 = 0;
+    const char *strtab2 = NULL;
+    Elf32_Sym *symtab2 = get_symtab(1, &num_syms2, &strtab2);
+    
+    if (!symtab1 || !symtab2) {
+        printf("Error: Both files must have a symbol table.\n");
+        return;
+    }
+    
+    // Check symbols in F1 against F2
+    for (int i = 1; i < num_syms1; i++) {
+        const char *name1 = strtab1 + symtab1[i].st_name;
+        if (strlen(name1) == 0) continue; // skip unnamed symbols
+        
+        Elf32_Sym *match = NULL;
+        for (int j = 1; j < num_syms2; j++) {
+            const char *name2 = strtab2 + symtab2[j].st_name;
+            if (strcmp(name1, name2) == 0) {
+                match = &symtab2[j];
+                break;
+            }
+        }
+        
+        int defined1 = (symtab1[i].st_shndx != SHN_UNDEF);
+        int defined2 = (match != NULL && match->st_shndx != SHN_UNDEF);
+        
+        if (defined1 && defined2) {
+            printf("Symbol %s multiply defined\n", name1);
+        } else if (!defined1 && !defined2) {
+            printf("Symbol %s undefined\n", name1);
+        }
+    }
+    
+    // Check symbols in F2 that are not in F1 (for undefined only)
+    for (int j = 1; j < num_syms2; j++) {
+        const char *name2 = strtab2 + symtab2[j].st_name;
+        if (strlen(name2) == 0) continue;
+        
+        if (symtab2[j].st_shndx == SHN_UNDEF) {
+            Elf32_Sym *match = NULL;
+            for (int i = 1; i < num_syms1; i++) {
+                const char *name1 = strtab1 + symtab1[i].st_name;
+                if (strcmp(name1, name2) == 0) {
+                    match = &symtab1[i];
+                    break;
+                }
+            }
+            if (match == NULL) {
+                printf("Symbol %s undefined\n", name2);
+            }
+        }
+    }
 }
 
 void merge_elf_files() {
-    printf("Not implemented yet\n");
+    if (num_open_files < 2) {
+        printf("Error: need 2 mapped ELF files to merge.\n");
+        return;
+    }
+
+    int fd_out = open("out.ro", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd_out < 0) {
+        perror("open out.ro");
+        return;
+    }
+
+    Elf32_Ehdr *ehdr1 = (Elf32_Ehdr *) elf_files[0].map_start;
+    Elf32_Ehdr *ehdr2 = (Elf32_Ehdr *) elf_files[1].map_start;
+
+    Elf32_Ehdr out_ehdr = *ehdr1;
+    if (write(fd_out, &out_ehdr, sizeof(Elf32_Ehdr)) != sizeof(Elf32_Ehdr)) {
+        perror("write ehdr");
+        close(fd_out);
+        return;
+    }
+
+    int shnum = ehdr1->e_shnum;
+    Elf32_Shdr *out_shdr = malloc(shnum * sizeof(Elf32_Shdr));
+    if (!out_shdr) {
+        perror("malloc");
+        close(fd_out);
+        return;
+    }
+    
+    Elf32_Shdr *shdr1 = (Elf32_Shdr *)((char *)elf_files[0].map_start + ehdr1->e_shoff);
+    Elf32_Shdr *shdr2 = (Elf32_Shdr *)((char *)elf_files[1].map_start + ehdr2->e_shoff);
+    Elf32_Shdr *sh_strtab1 = &shdr1[ehdr1->e_shstrndx];
+    const char *sh_strtab1_p = (const char *)elf_files[0].map_start + sh_strtab1->sh_offset;
+
+    Elf32_Shdr *sh_strtab2 = &shdr2[ehdr2->e_shstrndx];
+    const char *sh_strtab2_p = (const char *)elf_files[1].map_start + sh_strtab2->sh_offset;
+
+    for (int i = 0; i < shnum; i++) {
+        out_shdr[i] = shdr1[i]; 
+        const char *name = sh_strtab1_p + shdr1[i].sh_name;
+        
+        Elf32_Shdr *match2 = NULL;
+        for (int j = 0; j < ehdr2->e_shnum; j++) {
+            const char *name2 = sh_strtab2_p + shdr2[j].sh_name;
+            if (strcmp(name, name2) == 0) {
+                match2 = &shdr2[j];
+                break;
+            }
+        }
+
+        if (strcmp(name, ".text") == 0 || strcmp(name, ".data") == 0 || strcmp(name, ".rodata") == 0) {
+            out_shdr[i].sh_offset = lseek(fd_out, 0, SEEK_CUR);
+            
+            if (shdr1[i].sh_size > 0) {
+                write(fd_out, (char *)elf_files[0].map_start + shdr1[i].sh_offset, shdr1[i].sh_size);
+            }
+            
+            if (match2 && match2->sh_size > 0) {
+                write(fd_out, (char *)elf_files[1].map_start + match2->sh_offset, match2->sh_size);
+                out_shdr[i].sh_size = shdr1[i].sh_size + match2->sh_size;
+            }
+        } else if (shdr1[i].sh_type == SHT_SYMTAB) {
+            out_shdr[i].sh_offset = lseek(fd_out, 0, SEEK_CUR);
+            
+            Elf32_Sym *symtab = malloc(shdr1[i].sh_size);
+            memcpy(symtab, (char *)elf_files[0].map_start + shdr1[i].sh_offset, shdr1[i].sh_size);
+            
+            int num_syms = shdr1[i].sh_size / sizeof(Elf32_Sym);
+            
+            int num_syms2 = 0;
+            const char *strtab2 = NULL;
+            Elf32_Sym *symtab2 = get_symtab(1, &num_syms2, &strtab2);
+            
+            Elf32_Shdr *strtab_sec = &shdr1[shdr1[i].sh_link];
+            const char *strtab1_p = (const char *)elf_files[0].map_start + strtab_sec->sh_offset;
+
+            for (int k = 1; k < num_syms; k++) {
+                if (symtab[k].st_shndx == SHN_UNDEF) {
+                    const char *name1 = strtab1_p + symtab[k].st_name;
+                    
+                    if (symtab2) {
+                        for (int m = 1; m < num_syms2; m++) {
+                            const char *name2 = strtab2 + symtab2[m].st_name;
+                            if (strcmp(name1, name2) == 0 && symtab2[m].st_shndx != SHN_UNDEF) {
+                                symtab[k].st_shndx = symtab2[m].st_shndx;
+                                Elf32_Shdr *defining_sec_f1 = &shdr1[symtab2[m].st_shndx];
+                                symtab[k].st_value = symtab2[m].st_value + defining_sec_f1->sh_size;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (shdr1[i].sh_size > 0) {
+                write(fd_out, symtab, shdr1[i].sh_size);
+            }
+            free(symtab);
+        } else if (shdr1[i].sh_type != SHT_NULL && shdr1[i].sh_type != SHT_NOBITS) {
+            out_shdr[i].sh_offset = lseek(fd_out, 0, SEEK_CUR);
+            if (shdr1[i].sh_size > 0) {
+                write(fd_out, (char *)elf_files[0].map_start + shdr1[i].sh_offset, shdr1[i].sh_size);
+            }
+        } else if (shdr1[i].sh_type == SHT_NOBITS && match2) {
+            if (strcmp(name, ".bss") == 0) {
+                out_shdr[i].sh_size = shdr1[i].sh_size + match2->sh_size;
+            }
+        }
+    }
+
+    off_t shoff_new = lseek(fd_out, 0, SEEK_CUR);
+    write(fd_out, out_shdr, shnum * sizeof(Elf32_Shdr));
+
+    out_ehdr.e_shoff = shoff_new;
+    lseek(fd_out, 0, SEEK_SET);
+    write(fd_out, &out_ehdr, sizeof(Elf32_Ehdr));
+
+    free(out_shdr);
+    close(fd_out);
+    printf("Successfully merged files into 'out.ro'\n");
 }
 
 void quit() {
@@ -255,7 +447,7 @@ void quit() {
 int main(int argc, char **argv) {
     struct fun_desc menu[] = {
         {"Toggle <D>ebug Mode", 'D', toggle_debug_mode},
-        {"<E>xamine ELF File", 'E', examine_elf_file},
+        {"Examine ELF <F>ile", 'F', examine_elf_file},
         {"Print Section <N>ames", 'N', print_section_names},
         {"Print <S>ymbols", 'S', print_symbols},
         {"Print <R>elocations", 'R', print_relocations},
