@@ -1,0 +1,6 @@
+{
+  "name": "ESPL Container BY Marae Bshoty",
+  "image": "ghcr.io/mr3ee/devcontainer:latest",
+  "remoteUser": "vscode",
+  "onCreateCommand": "sudo apt-get update && sudo apt-get install -y wget"
+}
